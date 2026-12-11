@@ -2,14 +2,37 @@ from streamlit_geolocation import streamlit_geolocation
 
 import streamlit as st
 
-
 from activity_filter import is_activity, get_activity_groups
 
 import requests
 
+from src.bpr import (
+    load_bpr_model,
+    generate_bpr_scores,
+    normalize_bpr_scores
+)
 
+from src.popularity_reranker import popularity_rerank_integrated
 
+@st.cache_resource(show_spinner="Loading recommendation model...")
+def get_bpr_model():
+    return load_bpr_model("models")
 
+@st.cache_data(show_spinner="Loading popularity data...")
+def load_popularity_data():
+    import pandas as pd
+
+    popularity_groups = pd.read_csv(
+        "data/processed/activity_popularity_groups.csv",
+        dtype={"gmap_id": str}
+    )
+
+    popularity_profiles = pd.read_csv(
+        "data/processed/user_popularity_profiles.csv",
+        dtype={"user_id": str}
+    )
+
+    return popularity_groups, popularity_profiles
 
 def geocode_location(location_name, api_key):
     """
@@ -97,7 +120,46 @@ if st.session_state.page == "welcome":
 
     if st.button("Continue", type="primary"):
         st.session_state.user_type = user_type
-        st.session_state.page = "preferences"
+
+        if user_type == "Existing User":
+            st.session_state.page = "existing_user"
+        else:
+            st.session_state.page = "preferences"
+
+        st.rerun()
+
+elif st.session_state.page == "existing_user":
+
+    st.title("Welcome Back")
+
+    st.write(
+        "Enter your existing User ID to receive "
+        "personalized activity recommendations."
+    )
+
+    user_id = st.text_input("User ID")
+
+    if st.button("Continue", type="primary"):
+
+        user_id = user_id.strip()
+
+        if not user_id:
+            st.warning("Please enter your User ID.")
+
+        else:
+            bpr_model = get_bpr_model()
+            model_user_ids = bpr_model[2]
+
+            if user_id in model_user_ids:
+                st.session_state.user_id = user_id
+                st.session_state.page = "preferences"
+                st.rerun()
+
+            else:
+                st.error("User ID not found. Please try again.")
+
+    if st.button("Back"):
+        st.session_state.page = "welcome"
         st.rerun()
 
 elif st.session_state.page == "preferences":
@@ -113,7 +175,9 @@ elif st.session_state.page == "preferences":
         "Games & Recreation",
         "Sports & Recreation",
         "Nightlife & Live Entertainment",
-        "Sightseeing & Attractions"
+        "Sightseeing & Attractions",
+        "Shopping & Leisure",
+        "Wellness & Relaxation"
     ]
 
     selected_interests = st.multiselect(
@@ -137,8 +201,6 @@ elif st.session_state.page == "preferences":
                 st.session_state.interests = selected_interests
                 st.session_state.page = "context"
                 st.rerun()
-
-
 
 elif st.session_state.page == "context":
 
@@ -392,16 +454,12 @@ elif st.session_state.page == "context":
         st.session_state.page = "preferences"
         st.rerun()
 
-
 elif st.session_state.page == "recommendations":
     st.title("Your Activity Recommendations")
 
     import pandas as pd
     import ast
 
-    
- 
-    
     def parse_categories(value):
         if isinstance(value, list):
             return value
@@ -415,32 +473,36 @@ elif st.session_state.page == "recommendations":
 
         return []
 
-    @st.cache_data(show_spinner="Filtering activities...")
+   
+    @st.cache_data(show_spinner="Loading activities...")
     def load_activities():
-        activities = pd.read_csv(
-            "data/processed/activity_dataset.csv"
-        )
+        activities = pd.read_csv("data/processed/activity_dataset.csv")
+
+        activities = activities.drop_duplicates().reset_index(drop=True)
 
         activities["category"] = activities["category"].apply(
             parse_categories
         )
 
-        activities = activities[
-            activities["category"].apply(is_activity)
-        ].copy()
-
-        activities["activity_groups"] = (
-            activities["category"].apply(get_activity_groups)
+        activities["activity_groups"] = activities["activity_groups"].apply(
+            parse_categories
         )
 
         return activities
 
     activities = load_activities()
 
-    
+    if st.session_state.get("user_type") == "Existing User":
+
+        bpr_model = get_bpr_model()
+
+        bpr_scores = generate_bpr_scores(
+            st.session_state.user_id,
+            *bpr_model
+        )
+
     selected_interests = st.session_state.get("interests", [])
 
-    
     def matches_interests(groups):
         if not isinstance(groups, list):
             return False
@@ -449,10 +511,25 @@ elif st.session_state.page == "recommendations":
             set(groups) & set(selected_interests)
         )
 
-
     matching_activities = activities[
         activities["activity_groups"].apply(matches_interests)
     ].copy()
+
+    if st.session_state.get("user_type") == "Existing User":
+
+        matching_activities = matching_activities.merge(
+            bpr_scores,
+            on="gmap_id",
+            how="inner",
+            validate="many_to_one"
+        )
+
+        if matching_activities.empty:
+            st.warning(
+                "No activities with personalized scores "
+                "match your selected interests."
+            )
+            st.stop()
 
     from distance import add_distance_scores
 
@@ -468,6 +545,33 @@ elif st.session_state.page == "recommendations":
         user_location,
         radius_miles
     )
+
+    matching_activities = matching_activities[
+        matching_activities["distance_score"] >= 0
+    ].copy()
+
+    if matching_activities.empty:
+        st.warning(
+            "No matching activities within your selected "
+            "travel distance. Please increase your distance."
+        )
+
+        if st.button("Back to Context"):
+            st.session_state.page = "context"
+            st.rerun()
+
+        st.stop()
+
+    if st.session_state.get("user_type") == "Existing User":
+
+        matching_activities = matching_activities.sort_values(
+            by=["bpr_score", "gmap_id"],
+            ascending=[False, True]
+        ).head(200).copy()
+
+        matching_activities = normalize_bpr_scores(
+            matching_activities
+        )
 
     from budget import add_budget_scores
 
@@ -560,7 +664,6 @@ elif st.session_state.page == "recommendations":
             "°C",
         )
 
-    
     if activity_forecast is not None:
         context_scores = generate_context_scores_v3(
             activities=matching_activities,
@@ -583,7 +686,6 @@ elif st.session_state.page == "recommendations":
 
         context_scores["weather_score"] = float("nan")
 
-
     matching_activities = matching_activities.merge(
         context_scores[
             ["gmap_id", "weather_score", "time_score",
@@ -593,28 +695,218 @@ elif st.session_state.page == "recommendations":
         how="left",
     )
 
-    st.subheader("Scoring Verification")
+    if st.session_state.get("user_type") == "Existing User":
 
-    score_columns = [
-        "name",
-        "distance_score",
-        "budget_score",
-        "weather_score",
-        "time_score",
-        "time_availability",
-    ]
+        combined_weights = {
+            "bpr_normalized": 0.45,
+            "weather_score": 0.05,
+            "time_score": 0.35,
+            "distance_score": 0.10,
+            "budget_score": 0.05
+        }
 
-    st.dataframe(
-        matching_activities[score_columns].head(20),
-        hide_index=True,
+        weighted_scores = pd.Series(
+            0.0, index=matching_activities.index
+        )
+
+        available_weights = pd.Series(
+            0.0, index=matching_activities.index
+        )
+
+        for column, weight in combined_weights.items():
+
+            valid_scores = matching_activities[column].notna()
+
+            weighted_scores += (
+                matching_activities[column].fillna(0) * weight
+            )
+
+            available_weights += valid_scores.astype(float) * weight
+
+        matching_activities["combined_score"] = (
+            weighted_scores / available_weights.replace(0, float("nan"))
+        )
+
+    matching_activities = matching_activities[
+        matching_activities["time_availability"]
+        .ne("closed").fillna(True)
+    ].copy()
+
+    if matching_activities.empty:
+        st.warning(
+            "No eligible activities remain for "
+            "your selected date and time."
+        )
+
+        if st.button("Back to Context"):
+            st.session_state.page = "context"
+            st.rerun()
+
+        st.stop()
+
+    if st.session_state.get("user_type") == "Existing User":
+
+        popularity_groups, popularity_profiles = load_popularity_data()
+
+        matching_activities = matching_activities.merge(
+            popularity_groups,
+            on="gmap_id",
+            how="left",
+            validate="many_to_one"
+        )
+
+    if st.session_state.get("user_type") == "Existing User":
+
+        user_profile = popularity_profiles[
+            popularity_profiles["user_id"]
+            == st.session_state.user_id
+        ]
+
+        if len(user_profile) != 1:
+            st.error("A unique user popularity profile was not found.")
+            st.stop()
+
+        profile_columns = [
+            "long_tail_preference",
+            "mid_tail_preference",
+            "popular_preference"
+        ]
+
+        for column in profile_columns:
+            matching_activities[column] = user_profile[column].iloc[0]
+
+    if st.session_state.get("user_type") == "Existing User":
+
+        reranking_candidates = matching_activities.sort_values(
+            "gmap_id"
+        ).reset_index(drop=True)
+
+        final_recommendations = popularity_rerank_integrated(
+            reranking_candidates,
+            lambda_weight=0.20,
+            k=min(10, len(reranking_candidates)),
+            relevance_column="combined_score"
+        )
+
+    if st.session_state.get("user_type") == "New User":
+
+        context_weights = {
+            "weather_score": 0.05,
+            "time_score": 0.35,
+            "distance_score": 0.10,
+            "budget_score": 0.05
+        }
+
+        weighted_scores = pd.Series(
+            0.0, index=matching_activities.index
+        )
+
+        available_weights = pd.Series(
+            0.0, index=matching_activities.index
+        )
+
+        for column, weight in context_weights.items():
+
+            valid_scores = matching_activities[column].notna()
+
+            weighted_scores += (
+                matching_activities[column].fillna(0) * weight
+            )
+
+            available_weights += valid_scores.astype(float) * weight
+
+        matching_activities["combined_score"] = (
+            weighted_scores / available_weights.replace(0, float("nan"))
+        )
+
+    if st.session_state.get("user_type") == "New User":
+
+        final_recommendations = matching_activities.sort_values(
+            by=["combined_score", "gmap_id"],
+            ascending=[False, True]
+        ).head(10).copy()
+
+        final_recommendations["reranked_rank"] = range(
+            1, len(final_recommendations) + 1
+        )
+
+    st.subheader("Your Recommended Activities")
+
+    st.write(
+        f"Showing {len(final_recommendations)} recommended activities "
+        f"from {len(matching_activities):,} eligible candidates."
     )
 
-    st.write(f"Found {len(matching_activities):,} activities matching your interests.")
+    for _, activity in final_recommendations.iterrows():
 
-    st.dataframe(
-        matching_activities[["name", "address", "activity_groups"]].head(20),
-        hide_index=True
-    )
+        with st.container(border=True):
+
+            st.subheader(
+                f"{int(activity['reranked_rank'])}. {activity['name']}"
+            )
+
+            st.caption(
+                " | ".join(activity["activity_groups"])
+            )
+
+            address = activity["address"]
+
+            if pd.notna(address):
+
+                address = str(address)
+                name_prefix = str(activity["name"]) + ", "
+
+                if address.startswith(name_prefix):
+                    address = address[len(name_prefix):]
+
+                st.write(f"**Address:** {address}")
+
+            else:
+                st.write("**Address:** Unavailable")
+
+            col1, col2 = st.columns(2)
+
+            with col1:
+
+                rating = activity["avg_rating"]
+                reviews = activity["num_of_reviews"]
+
+                if pd.notna(rating):
+                    st.write(f"**Rating:** {rating:.1f}/5")
+                else:
+                    st.write("**Rating:** Unavailable")
+
+                if pd.notna(reviews):
+                    st.write(f"**Reviews:** {int(reviews):,}")
+
+                st.write(
+                    f"**Distance (straight-line):** "
+                    f"{activity['distance_miles']:.2f} miles"
+                )
+
+            with col2:
+
+                price = activity["price"]
+
+                if pd.notna(price):
+                    st.write(f"**Price:** {price}")
+                else:
+                    st.write("**Price:** Information unavailable")
+
+                availability = activity["time_availability"]
+
+                if availability == "open":
+                    st.success("Expected to be open during selected time")
+                elif availability == "closed":
+                    st.error("Closed during selected time")
+                else:
+                    st.warning("Opening hours unverified")
+
+            if pd.notna(activity["url"]):
+                st.link_button(
+                    "View on Google Maps",
+                    str(activity["url"])
+                )
 
     if st.button("Back to Context"):
         st.session_state.page = "context"
