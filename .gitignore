@@ -20,3 +20,6 @@ Desktop.ini
 
 # Local VS Code editor settings
 .vscode/
+
+# Streamlit secrets and API credentials
+.streamlit/secrets.toml

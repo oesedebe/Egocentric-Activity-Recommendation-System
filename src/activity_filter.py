@@ -68,7 +68,28 @@ activity_groups = {
         "scenic spot",
         "observation deck",
         "monument"
-    ]
+    ],
+
+    "Shopping & Leisure": [
+    "shopping mall",
+    "shopping center",
+    "bookstore",
+    "book store",
+    "antique store",
+    "flea market",
+    "farmers market",
+    "boutique"
+],
+
+"Wellness & Relaxation": [
+    "spa",
+    "day spa",
+    "massage spa",
+    "wellness center",
+    "meditation center",
+    "hot spring",
+    "sauna"
+]
 }
 
 # exclusion terms creating false positives 
@@ -79,11 +100,11 @@ exclusions = [
     "gymnastics center",
     "rv park",
     "recreational vehicle park",
-    "store",
-    "shop",
-    "shopping mall",
     "supermarket",
     "grocery store",
+    "convenience store",
+    "department store",
+    "hardware store",
     "repair",
     "contractor",
     "supplier",
@@ -97,7 +118,21 @@ exclusions = [
     "warehouse",
     "storage",
     "wedding venue",
-    "banquet hall"
+    "banquet hall",
+    "fast food restaurant"
+]
+
+excluded_chains = [
+    "mcdonald's",
+    "mcdonalds",
+    "burger king",
+    "wendy's",
+    "wendys",
+    "taco bell",
+    "subway",
+    "kfc",
+    "dunkin",
+    "starbucks"
 ]
 
 # checks for a matching keyword between local label and our keywords
@@ -123,6 +158,15 @@ def has_exclusion(categories):
 
     return False
 
+def is_excluded_chain(name):
+
+    if not isinstance(name, str):
+        return False
+
+    return any(
+        matches_keyword(name, chain)
+        for chain in excluded_chains
+    )
 
 def get_activity_groups(categories):
 
@@ -175,13 +219,15 @@ def get_confidence(categories):
     else:
         return "Low"
 
-def is_activity(categories):
+def is_activity(categories, name=None):
 
     if not isinstance(categories, list):
         return False
 
-    if has_exclusion(categories):
+    if is_excluded_chain(name):
         return False
 
+    if has_exclusion(categories):
+        return False
 
     return len(get_activity_groups(categories)) > 0
