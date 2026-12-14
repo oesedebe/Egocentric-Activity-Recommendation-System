@@ -476,7 +476,7 @@ elif st.session_state.page == "recommendations":
    
     @st.cache_data(show_spinner="Loading activities...")
     def load_activities():
-        activities = pd.read_csv("data/processed/activity_dataset_refined.csv")
+        activities = pd.read_csv("data/processed/activity_dataset.csv")
 
         activities = activities.drop_duplicates().reset_index(drop=True)
 
